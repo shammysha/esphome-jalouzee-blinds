@@ -1,7 +1,7 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import pins
-from esphome.components import cover, sensor, adc
+from esphome.components import adc, binary_sensor, button, cover, number, select, sensor, text_sensor
 from esphome.components.esp32 import (
     add_idf_sdkconfig_option,
     include_builtin_idf_component,
@@ -12,7 +12,7 @@ try:
     from esphome.components.esp32 import require_mbedtls_tls_extras
 except ImportError:  # ESPHome < 2026.10.0: AES-CCM was never trimmed, nothing to request
     require_mbedtls_tls_extras = None
-from esphome.const import CONF_ID
+from esphome.const import CONF_NAME, ENTITY_CATEGORY_DIAGNOSTIC
 from esphome.core import CORE
 
 CODEOWNERS = ["@your-github-handle"]
@@ -41,6 +41,11 @@ AUTO_LOAD = [
 
 jalouzee_blinds_ns = cg.esphome_ns.namespace("jalouzee_blinds")
 JalouzeeBlinds = jalouzee_blinds_ns.class_("JalouzeeBlinds", cover.Cover, cg.Component)
+CalibrationButton = jalouzee_blinds_ns.class_("CalibrationButton", button.Button)
+CancelCalibrationButton = jalouzee_blinds_ns.class_("CancelCalibrationButton", button.Button)
+FaultResetButton = jalouzee_blinds_ns.class_("FaultResetButton", button.Button)
+AngleSourceSelect = jalouzee_blinds_ns.class_("AngleSourceSelect", select.Select)
+FaultTimeoutNumber = jalouzee_blinds_ns.class_("FaultTimeoutNumber", number.Number)
 
 # --- config keys ------------------------------------------------------------
 CONF_MOTOR = "motor"
@@ -153,6 +158,29 @@ def _validate_root(config):
         raise cv.Invalid("position: encoder is set, but the 'encoder' block is missing")
     if config[CONF_BLE_RELAY] and not CORE.is_esp32:
         raise cv.Invalid("'ble_relay' requires an ESP32 (no BLE on this platform)")
+
+    # ESPHome 2026.12 builds its entity lists at code generation time. Validate
+    # the implicit children here so their IDs participate in normal resolution
+    # without adding any required (or configurable) keys to the cover YAML.
+    children = config["_sub_entities"] = {
+        "calibration": button.button_schema(CalibrationButton)({CONF_NAME: "Calibration"}),
+        "cancel": button.button_schema(CancelCalibrationButton)({CONF_NAME: "Cancel Calibration"}),
+        "reset": button.button_schema(FaultResetButton)({CONF_NAME: "Reset Fault"}),
+        "source": select.select_schema(AngleSourceSelect)({CONF_NAME: "Angle Source"}),
+        "timeout": number.number_schema(FaultTimeoutNumber)({CONF_NAME: "Fault Timeout (s)"}),
+        "message": text_sensor.text_sensor_schema()({CONF_NAME: "Calibration Message"}),
+        "step": sensor.sensor_schema(accuracy_decimals=0)({CONF_NAME: "Calibration Step"}),
+        "calibrated": binary_sensor.binary_sensor_schema()({CONF_NAME: "Calibrated"}),
+        "fault": binary_sensor.binary_sensor_schema()({CONF_NAME: "Fault"}),
+    }
+    diagnostic = binary_sensor.binary_sensor_schema(entity_category=ENTITY_CATEGORY_DIAGNOSTIC)
+    if CONF_ENCODER in config:
+        if CONF_A in config[CONF_ENCODER]:
+            children["hall"] = diagnostic({CONF_NAME: "Hall Calibrated"})
+        else:
+            children["adc"] = diagnostic({CONF_NAME: "ADC Calibrated"})
+    if CONF_ANGLE in config:
+        children["angle"] = diagnostic({CONF_NAME: "Angle Calibrated"})
     return config
 
 
@@ -186,38 +214,38 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
-async def to_code(config):
-    # calibration_button_, cancel_calibration_button_, fault_reset_button_,
-    # angle_source_select_, fault_timeout_number_, calibration_text_sensor_,
-    # calibration_step_sensor_, calibrated_binary_sensor_ and
-    # fault_binary_sensor_ are created directly in C++ (register_sub_entities_)
-    # rather than via YAML platforms. Without this, CORE.platform_counts stays
-    # at 0/undersized for these domains, so USE_SELECT/USE_NUMBER (and the
-    # ESPHOME_ENTITY_*_COUNT StaticVector sizing) never get emitted, and
-    # register_select()/register_number() won't exist.
-    for _ in range(3):
-        CORE.register_platform_component("button", None)
-    CORE.register_platform_component("select", None)
-    CORE.register_platform_component("number", None)
-    CORE.register_platform_component("text_sensor", None)
-    # "sensor" is already used by the user's own YAML (e.g. the mpu6050
-    # platform) when angle is configured, but that only accounts for THAT
-    # sensor's slot — calibration_step_sensor_ is an extra one created here in
-    # C++, so it needs its own count bump same as text_sensor/select/number
-    # above.
-    CORE.register_platform_component("sensor", None)
-    # 2 base sensors ("Calibrated", "Fault") + per-source calibration
-    # diagnostics, created only for sources actually configured (see
-    # SubEntities::setup): 1 extra for encoder (Hall or ADC — mutually
-    # exclusive) + 1 extra for angle.
-    binary_sensor_count = 2
-    if CONF_ENCODER in config:
-        binary_sensor_count += 1
-    if CONF_ANGLE in config:
-        binary_sensor_count += 1
-    for _ in range(binary_sensor_count):
-        CORE.register_platform_component("binary_sensor", None)
+async def _register_sub_entities(var, children):
+    for key in ("calibration", "cancel", "reset"):
+        btn = await button.new_button(children[key])
+        cg.add(btn.set_parent(var))
 
+    entities = var.sub_entities()
+    options = ["auto"]
+    if "angle" in children:
+        options.append("angle")
+    if "hall" in children or "adc" in children:
+        options.append("encoder")
+    source = await select.new_select(children["source"], options=options)
+    cg.add(source.set_parent(var))
+    cg.add(entities.set_angle_source_select(source))
+
+    timeout = await number.new_number(children["timeout"], min_value=1, max_value=300, step=1)
+    cg.add(timeout.set_parent(var))
+    cg.add(entities.set_fault_timeout_number(timeout))
+    cg.add(entities.set_message_sensor(await text_sensor.new_text_sensor(children["message"])))
+    cg.add(entities.set_step_sensor(await sensor.new_sensor(children["step"])))
+    for key, setter in (
+        ("calibrated", entities.set_calibrated_sensor),
+        ("fault", entities.set_fault_sensor),
+        ("hall", entities.set_hall_calibrated_sensor),
+        ("adc", entities.set_adc_calibrated_sensor),
+        ("angle", entities.set_angle_calibrated_sensor),
+    ):
+        if key in children:
+            cg.add(setter(await binary_sensor.new_binary_sensor(children[key])))
+
+
+async def to_code(config):
     if CORE.is_esp32:
         # Re-enable ESP-IDF's ADC driver (excluded by default since
         # ESPHome 2026.9.0 -- see AUTO_LOAD's doc comment above). Not
@@ -234,6 +262,7 @@ async def to_code(config):
 
     var = await cover.new_cover(config)
     await cg.register_component(var, config)
+    await _register_sub_entities(var, config["_sub_entities"])
 
     motor = config[CONF_MOTOR]
     in1 = await cg.gpio_pin_expression(motor[CONF_IN1])
@@ -258,6 +287,7 @@ async def to_code(config):
     cg.add(var.set_fault_timeout(config[CONF_FAULT_TIMEOUT]))
 
     if config[CONF_BLE_RELAY]:
+        cg.add_define("USE_JALOUZEE_BLE_RELAY")
         cg.add(var.set_ble_relay_enabled(True))
 
         if CONF_NET_KEY in config:

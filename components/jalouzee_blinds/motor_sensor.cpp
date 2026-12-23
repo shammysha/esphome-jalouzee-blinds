@@ -42,7 +42,7 @@ void MotorSensor::setup() {
     this->adc_sensor_ = new adc::ADCSensor();  // NOLINT(cppcoreguidelines-owning-memory)
     this->adc_sensor_->set_pin(this->adc_gpio_pin_);
 #ifdef USE_ESP32
-    this->adc_sensor_->set_attenuation(adc::ADC_ATTEN_DB_12_COMPAT);
+    this->adc_sensor_->set_attenuation(ADC_ATTEN_DB_12);
 #endif
     this->adc_sensor_->setup();
   }

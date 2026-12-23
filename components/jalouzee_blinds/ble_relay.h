@@ -5,7 +5,7 @@
 
 #include "esphome/core/component.h"
 
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
 
 namespace esphome {
 namespace jalouzee_blinds {
@@ -52,4 +52,4 @@ class BleRelay {
 }  // namespace jalouzee_blinds
 }  // namespace esphome
 
-#endif  // USE_ESP32
+#endif  // USE_JALOUZEE_BLE_RELAY

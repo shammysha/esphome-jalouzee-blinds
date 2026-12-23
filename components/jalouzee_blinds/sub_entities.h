@@ -1,7 +1,6 @@
 #pragma once
 
 #include <string>
-#include <vector>
 #include "esphome/components/button/button.h"
 #include "esphome/components/select/select.h"
 #include "esphome/components/number/number.h"
@@ -67,13 +66,19 @@ class FaultTimeoutNumber : public number::Number {
   JalouzeeBlinds *parent_{nullptr};
 };
 
-// Creates/registers the nested entities and publishes their state — "sensor
-// bookkeeping". Reacting to presses/changes (see the classes above) stays
-// in JalouzeeBlinds (general logic).
+// cover.py creates and registers the entities. Keep references only to
+// those whose state the cover needs to publish.
 class SubEntities {
  public:
-  void setup(JalouzeeBlinds *parent, bool has_hall, bool has_adc, bool has_mpu, const char *initial_angle_source,
-             uint32_t initial_fault_timeout_s);
+  void set_angle_source_select(AngleSourceSelect *select) { this->angle_source_select_ = select; }
+  void set_fault_timeout_number(FaultTimeoutNumber *number) { this->fault_timeout_number_ = number; }
+  void set_message_sensor(text_sensor::TextSensor *sensor) { this->calibration_text_sensor_ = sensor; }
+  void set_step_sensor(sensor::Sensor *sensor) { this->calibration_step_sensor_ = sensor; }
+  void set_calibrated_sensor(binary_sensor::BinarySensor *sensor) { this->calibrated_binary_sensor_ = sensor; }
+  void set_fault_sensor(binary_sensor::BinarySensor *sensor) { this->fault_binary_sensor_ = sensor; }
+  void set_hall_calibrated_sensor(binary_sensor::BinarySensor *sensor) { this->hall_calibrated_binary_sensor_ = sensor; }
+  void set_adc_calibrated_sensor(binary_sensor::BinarySensor *sensor) { this->adc_calibrated_binary_sensor_ = sensor; }
+  void set_angle_calibrated_sensor(binary_sensor::BinarySensor *sensor) { this->angle_calibrated_binary_sensor_ = sensor; }
 
   void set_calibration_message(const std::string &msg) { this->calibration_text_sensor_->publish_state(msg); }
   const std::string &calibration_message_state() const { return this->calibration_text_sensor_->state; }
@@ -105,15 +110,6 @@ class SubEntities {
   }
 
  protected:
-  // configure_entity_() only stores a StringRef (no copy) — keep the built name
-  // strings alive here for the lifetime of the device. setup() reserves exactly
-  // the number of make_name() calls it makes so the vector never reallocates
-  // (which would invalidate the c_str() pointers already handed to entities).
-  std::vector<std::string> entity_name_storage_;
-
-  CalibrationButton *calibration_button_{nullptr};
-  CancelCalibrationButton *cancel_calibration_button_{nullptr};
-  FaultResetButton *fault_reset_button_{nullptr};
   AngleSourceSelect *angle_source_select_{nullptr};
   FaultTimeoutNumber *fault_timeout_number_{nullptr};
   text_sensor::TextSensor *calibration_text_sensor_{nullptr};

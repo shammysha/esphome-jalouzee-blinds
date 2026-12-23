@@ -1,6 +1,6 @@
 #include "ble_relay.h"
 
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
 
 #include <cmath>
 #include <cstring>
@@ -23,8 +23,13 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 
+#include "esp_idf_version.h"
+#if ESP_IDF_VERSION_MAJOR >= 6
+#include "psa/crypto.h"
+#else
 #include "mbedtls/ccm.h"
 #include "mbedtls/cmac.h"
+#endif
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -278,26 +283,63 @@ static bool nimble_bringup() {
   return true;
 }
 
-// --- AES-CCM/CMAC helpers (mbedTLS directly -- no esp_ble_mesh crypto needed) --
-static bool ccm_encrypt_(const uint8_t key[16], const uint8_t nonce[13], const uint8_t *plain, uint8_t plain_len,
-                          uint8_t *out_cipher, uint8_t *out_mic) {
+// ESP-IDF 6 uses PSA Crypto in place of the legacy Mbed TLS CCM/CMAC APIs.
+// Both paths use the same two-byte payload followed by its four-byte MIC.
+static constexpr size_t DATA_LEN = 2;
+#if ESP_IDF_VERSION_MAJOR >= 6
+static constexpr psa_algorithm_t CCM_ALG = PSA_ALG_AEAD_WITH_SHORTENED_TAG(PSA_ALG_CCM, MIC_LEN);
+
+static bool import_aes_key_(const uint8_t key[16], psa_algorithm_t alg, psa_key_usage_t usage, psa_key_id_t *id) {
+  psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+  psa_set_key_bits(&attr, 128);
+  psa_set_key_algorithm(&attr, alg);
+  psa_set_key_usage_flags(&attr, usage);
+  psa_status_t status = psa_import_key(&attr, key, 16, id);
+  psa_reset_key_attributes(&attr);
+  return status == PSA_SUCCESS;
+}
+#endif
+
+static bool ccm_encrypt_(const uint8_t key[16], const uint8_t nonce[13], const uint8_t plain[DATA_LEN],
+                         uint8_t out[DATA_LEN + MIC_LEN]) {
+#if ESP_IDF_VERSION_MAJOR >= 6
+  psa_key_id_t id;
+  if (!import_aes_key_(key, CCM_ALG, PSA_KEY_USAGE_ENCRYPT, &id)) return false;
+  size_t written = 0;
+  psa_status_t status =
+      psa_aead_encrypt(id, CCM_ALG, nonce, 13, nullptr, 0, plain, DATA_LEN, out, DATA_LEN + MIC_LEN, &written);
+  psa_destroy_key(id);
+  return status == PSA_SUCCESS && written == DATA_LEN + MIC_LEN;
+#else
   mbedtls_ccm_context ctx;
   mbedtls_ccm_init(&ctx);
   bool ok = mbedtls_ccm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 128) == 0 &&
-            mbedtls_ccm_encrypt_and_tag(&ctx, plain_len, nonce, 13, nullptr, 0, plain, out_cipher, out_mic,
-                                         MIC_LEN) == 0;
+            mbedtls_ccm_encrypt_and_tag(&ctx, DATA_LEN, nonce, 13, nullptr, 0, plain, out, out + DATA_LEN, MIC_LEN) == 0;
   mbedtls_ccm_free(&ctx);
   return ok;
+#endif
 }
 
-static bool ccm_decrypt_(const uint8_t key[16], const uint8_t nonce[13], const uint8_t *cipher, uint8_t cipher_len,
-                          const uint8_t *mic, uint8_t *out_plain) {
+static bool ccm_decrypt_(const uint8_t key[16], const uint8_t nonce[13], const uint8_t cipher[DATA_LEN + MIC_LEN],
+                         uint8_t out_plain[DATA_LEN]) {
+#if ESP_IDF_VERSION_MAJOR >= 6
+  psa_key_id_t id;
+  if (!import_aes_key_(key, CCM_ALG, PSA_KEY_USAGE_DECRYPT, &id)) return false;
+  size_t written = 0;
+  psa_status_t status =
+      psa_aead_decrypt(id, CCM_ALG, nonce, 13, nullptr, 0, cipher, DATA_LEN + MIC_LEN, out_plain, DATA_LEN, &written);
+  psa_destroy_key(id);
+  return status == PSA_SUCCESS && written == DATA_LEN;
+#else
   mbedtls_ccm_context ctx;
   mbedtls_ccm_init(&ctx);
   bool ok = mbedtls_ccm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 128) == 0 &&
-            mbedtls_ccm_auth_decrypt(&ctx, cipher_len, nonce, 13, nullptr, 0, cipher, out_plain, mic, MIC_LEN) == 0;
+            mbedtls_ccm_auth_decrypt(&ctx, DATA_LEN, nonce, 13, nullptr, 0, cipher, out_plain, cipher + DATA_LEN,
+                                     MIC_LEN) == 0;
   mbedtls_ccm_free(&ctx);
   return ok;
+#endif
 }
 
 static void build_nonce_(uint8_t msg_type, uint16_t src, uint32_t msg_id, uint8_t out[13]) {
@@ -327,8 +369,17 @@ static bool derive_app_key_(uint8_t app_idx, uint8_t out_key[16]) {
   uint8_t input[16] = {0};
   input[0] = 0x01;  // derivation label: "app key"
   input[1] = app_idx;
+#if ESP_IDF_VERSION_MAJOR >= 6
+  psa_key_id_t id;
+  if (!import_aes_key_(NET_KEY, PSA_ALG_CMAC, PSA_KEY_USAGE_SIGN_MESSAGE, &id)) return false;
+  size_t written = 0;
+  psa_status_t status = psa_mac_compute(id, PSA_ALG_CMAC, input, sizeof(input), out_key, 16, &written);
+  psa_destroy_key(id);
+  return status == PSA_SUCCESS && written == 16;
+#else
   const mbedtls_cipher_info_t *cipher_info = mbedtls_cipher_info_from_type(MBEDTLS_CIPHER_AES_128_ECB);
   return cipher_info != nullptr && mbedtls_cipher_cmac(cipher_info, NET_KEY, 128, input, sizeof(input), out_key) == 0;
+#endif
 }
 
 // --- Enrolled app_idx validity (persisted) ----------------------------------
@@ -629,14 +680,11 @@ static void send_encrypted_(uint8_t msg_type, uint16_t dst, uint8_t header_app_i
   uint8_t nonce[13];
   uint32_t msg_id = own_msg_id_next_++;
   build_nonce_(msg_type, own_addr_, msg_id, nonce);
-  uint8_t cipher[2], mic[MIC_LEN];
-  if (!ccm_encrypt_(key, nonce, plain, 2, cipher, mic)) {
+  uint8_t cipher_and_mic[DATA_LEN + MIC_LEN];
+  if (!ccm_encrypt_(key, nonce, plain, cipher_and_mic)) {
     ESP_LOGW(TAG, "Failed to encrypt msg_type=%u", msg_type);
     return;
   }
-  uint8_t cipher_and_mic[2 + MIC_LEN];
-  memcpy(cipher_and_mic, cipher, 2);
-  memcpy(cipher_and_mic + 2, mic, MIC_LEN);
 
   uint8_t adv[MAX_ADV_LEN];
   uint8_t len = build_adv_(msg_type, TTL_START, msg_id, own_addr_, dst, header_app_idx, cipher_and_mic,
@@ -973,18 +1021,17 @@ static void process_relay_payload_(const uint8_t *payload, uint8_t payload_len) 
   if (dedup_seen_(src, msg_id)) return;
   dedup_remember_(src, msg_id);
 
-  if (cipher_len == 2) {
+  if (cipher_len == DATA_LEN) {
     uint8_t nonce[13];
     build_nonce_(msg_type, src, msg_id, nonce);
-    uint8_t plain[2];
+    uint8_t plain[DATA_LEN];
 
     if (msg_type == MSG_CMD && (dst == own_addr_ || dst == ADDR_BROADCAST)) {
       if (!app_idx_valid_(app_idx)) {
         ESP_LOGW(TAG, "CMD with unauthorized app_idx=0x%02x, dropping", app_idx);
       } else {
         uint8_t app_key[16];
-        if (derive_app_key_(app_idx, app_key) &&
-            ccm_decrypt_(app_key, nonce, cipher_and_mic, cipher_len, cipher_and_mic + cipher_len, plain)) {
+        if (derive_app_key_(app_idx, app_key) && ccm_decrypt_(app_key, nonce, cipher_and_mic, plain)) {
           ESP_LOGI(TAG, "CMD from 0x%04x: cmd=%u param=%u", src, plain[0], plain[1]);
           dispatch_command_(plain[0], plain[1]);
           send_status_(app_idx);
@@ -993,7 +1040,7 @@ static void process_relay_payload_(const uint8_t *payload, uint8_t payload_len) 
         }
       }
     } else if (msg_type == MSG_KEY_ANNOUNCE || msg_type == MSG_KEY_REVOKE) {
-      if (ccm_decrypt_(NET_KEY, nonce, cipher_and_mic, cipher_len, cipher_and_mic + cipher_len, plain)) {
+      if (ccm_decrypt_(NET_KEY, nonce, cipher_and_mic, plain)) {
         uint8_t announced_app_idx = plain[0];
         bool now_valid = (msg_type == MSG_KEY_ANNOUNCE);
         if (app_idx_valid_(announced_app_idx) != now_valid) {
@@ -1328,4 +1375,4 @@ void BleRelay::notify_movement_stopped() {
 }  // namespace jalouzee_blinds
 }  // namespace esphome
 
-#endif  // USE_ESP32
+#endif  // USE_JALOUZEE_BLE_RELAY

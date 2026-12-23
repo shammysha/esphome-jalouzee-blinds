@@ -191,8 +191,10 @@ void JalouzeeBlinds::setup() {
     const char *initial_mode = "auto";
     if (this->store_.angle_source_mode == ANGLE_SOURCE_MPU6050) initial_mode = "angle";
     else if (this->store_.angle_source_mode == ANGLE_SOURCE_ENCODER) initial_mode = "encoder";
-    this->sub_entities_.setup(this, this->hall_adc_.has_hall(), this->hall_adc_.has_adc(), this->mpu_.has_mpu(),
-                               initial_mode, this->fault_timeout_s_);
+    this->sub_entities_.set_angle_source_state(initial_mode);
+    this->sub_entities_.set_fault_timeout_state(this->fault_timeout_s_);
+    this->sub_entities_.set_calibration_step(this->cal_state_);
+    this->sub_entities_.set_fault(this->fault_active_);
   }
   this->publish_calibration_diagnostics_();
   this->set_calibration_message_(MSG_ENTER_CALIBRATION);
@@ -201,7 +203,7 @@ void JalouzeeBlinds::setup() {
   this->tilt = this->position;
   this->publish_state();
 
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
   // After position/tilt above, so the first STATUS packet (see
   // ble_relay.cpp) reflects the real restored position rather than 0.
   if (this->ble_relay_enabled_) {
@@ -287,7 +289,7 @@ void JalouzeeBlinds::loop() {
     }
   }
 
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
   if (this->ble_relay_enabled_) {
     this->ble_relay_.loop();
   }
@@ -452,7 +454,7 @@ void JalouzeeBlinds::trigger_fault_() {
   this->target_percent_ = NAN;
   this->clear_movement_in_progress_();
   this->sub_entities_.set_fault(true);
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
   if (this->ble_relay_enabled_) {
     this->ble_relay_.notify_movement_stopped();
   }
@@ -538,7 +540,7 @@ void JalouzeeBlinds::control(const cover::CoverCall &call) {
     this->motor_.stop();
     this->target_percent_ = NAN;
     this->clear_movement_in_progress_();
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
     if (this->ble_relay_enabled_) {
       this->ble_relay_.notify_movement_stopped();
     }
@@ -634,7 +636,7 @@ void JalouzeeBlinds::handle_movement_() {
     this->tilt = this->position;
     this->publish_state();
 
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
     if (this->ble_relay_enabled_) {
       this->ble_relay_.notify_movement_stopped();
     }

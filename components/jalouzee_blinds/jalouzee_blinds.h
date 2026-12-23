@@ -38,13 +38,14 @@ class JalouzeeBlinds : public cover::Cover, public Component {
   cover::CoverTraits get_traits() override;
 
   // --- setters called from codegen (cover.py) ---
+  SubEntities &sub_entities() { return this->sub_entities_; }
   void set_motor_pins(GPIOPin *in1, GPIOPin *in2) { this->motor_.set_pins(in1, in2); }
   void set_hall_encoder_pins(InternalGPIOPin *a, InternalGPIOPin *b) { this->hall_adc_.set_hall_pins(a, b); }
   void set_adc_pin(InternalGPIOPin *pin) { this->hall_adc_.set_adc_pin(pin); }
   void set_mpu6050_sensor(sensor::Sensor *sens) { this->mpu_.set_sensor(sens); }
   void set_angle_source_mode(uint8_t mode) { this->configured_angle_source_mode_ = mode; }
   void set_fault_timeout(uint32_t seconds) { this->fault_timeout_s_ = seconds; }
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
   void set_ble_relay_enabled(bool enabled) { this->ble_relay_enabled_ = enabled; }
   void set_net_key(std::array<uint8_t, 16> key) { this->ble_relay_.set_net_key(key); }
 #endif
@@ -56,7 +57,7 @@ class JalouzeeBlinds : public cover::Cover, public Component {
   void on_angle_source_select_changed(const std::string &value);
   void on_fault_timeout_changed(float seconds);
 
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
   // Read by ble_relay.cpp's broadcast_own_status_() -- an uncalibrated
   // blind's `position` is meaningless (never actually measured, just
   // whatever it defaulted/was last saved to), so it must not be flooded
@@ -127,7 +128,7 @@ class JalouzeeBlinds : public cover::Cover, public Component {
   MpuSensor mpu_;
   Controller angle_cal_;
   SubEntities sub_entities_;
-#ifdef USE_ESP32
+#ifdef USE_JALOUZEE_BLE_RELAY
   BleRelay ble_relay_;
   bool ble_relay_enabled_{false};
 #endif
